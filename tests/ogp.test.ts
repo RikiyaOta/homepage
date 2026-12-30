@@ -1,5 +1,5 @@
 // OGP の取得とパースの単体テスト。外部サイトへは接続せず、globalThis.fetch を差し替えて検証する。
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { fetchOgp, fetchOgps, parseOgp } from "../src/ogp.ts";
 
@@ -81,7 +81,11 @@ test("内部アドレスへは取りに行かない", async () => {
     "http://169.254.169.254/",
     "http://[::1]/",
     "http://[fd00::1]/",
+    "http://[fd12:3456::1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://[fe80::1]/",
     "http://localhost/x",
+    "http://localhost./x",
   ]) {
     assert.equal(await fetchOgp(url), null, url);
   }
@@ -142,7 +146,8 @@ test("同じ URL は 1 回だけ取得する", async () => {
   assert.equal(calls.filter((url) => url === "https://other.test/x").length, 1);
 });
 
-test("取得した OGP は URL ごとにキャッシュし、次回は取りに行かない", async (t) => {
+// Cache API の代わりに使う、メモリ上の簡易キャッシュ
+function installMemoryCache(t: TestContext): Map<string, { body: string; init: ResponseInit }> {
   const store = new Map<string, { body: string; init: ResponseInit }>();
   const memoryCache = {
     async match(key: string) {
@@ -157,11 +162,63 @@ test("取得した OGP は URL ごとにキャッシュし、次回は取りに�
   t.after(() => {
     delete (globalThis as { caches?: unknown }).caches;
   });
+  return store;
+}
 
+function cacheControlOf(stored: { init: ResponseInit } | undefined): string {
+  return new Headers(stored?.init.headers).get("cache-control") ?? "";
+}
+
+test("リダイレクト先が自サイトなら取得しない", async () => {
+  handler = (url) =>
+    url.hostname === "example.com"
+      ? new Response(null, { status: 302, headers: { location: "https://rikiyaota.kyoto/x" } })
+      : page(`<meta property="og:title" content="自サイト">`);
+  const ogp = await fetchOgp("https://example.com/start", undefined, {
+    budget: { count: 0 },
+    excludeHost: "rikiyaota.kyoto",
+  });
+  assert.equal(ogp, null);
+  assert.deepEqual(calls, ["https://example.com/start"], "自サイトへは要求しない");
+});
+
+test("取得した OGP は URL ごとにキャッシュし、次回は取りに行かない", async (t) => {
+  installMemoryCache(t);
   handler = () => page(`<meta property="og:title" content="キャッシュ対象">`);
   assert.equal((await fetchOgp("https://example.com/cached"))?.title, "キャッシュ対象");
   assert.equal(calls.length, 1);
 
   assert.equal((await fetchOgp("https://example.com/cached"))?.title, "キャッシュ対象");
   assert.equal(calls.length, 1, "2 回目は取得しない");
+});
+
+test("保存する応答に保持時間 (Cache-Control) を付ける", async (t) => {
+  const store = installMemoryCache(t);
+  const key = (url: string) => `https://ogp.invalid/${encodeURIComponent(url)}`;
+
+  handler = () => page(`<meta property="og:title" content="x">`);
+  await fetchOgp("https://example.com/ok");
+  assert.match(cacheControlOf(store.get(key("https://example.com/ok"))), /max-age=86400/);
+
+  handler = () => new Response("nope", { status: 404 });
+  await fetchOgp("https://example.com/ng");
+  assert.match(cacheControlOf(store.get(key("https://example.com/ng"))), /max-age=3600/);
+});
+
+test("ページ全体の時間切れで諦めたリンクはキャッシュしない", async (t) => {
+  const store = installMemoryCache(t);
+  handler = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
+  await fetchOgps(["https://example.com/slow1", "https://example.com/slow2"], { budgetMs: 50 });
+  assert.equal(store.size, 0, "打ち切っただけのリンクは失敗としてキャッシュしない");
+});
+
+test("長い属性名のメタタグが大量にあっても走査は極端に遅くならない", () => {
+  const tag = `<meta ${"a".repeat(2000)}>`;
+  const pathological = tag.repeat(Math.ceil((500 * 1024) / tag.length));
+  const started = performance.now();
+  parseOgp(pathological, "https://example.com/");
+  assert.ok(performance.now() - started < 1000, "入力サイズに対してほぼ比例する");
 });

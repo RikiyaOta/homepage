@@ -51,10 +51,15 @@ interface RequestBudget {
   count: number;
 }
 
+interface FetchContext {
+  budget: RequestBudget;
+  // リクエストを受けたサイト自身のホスト。リダイレクト先も含めて取得対象から外す
+  excludeHost?: string;
+}
+
 export interface OgpOptions {
   budgetMs?: number;
   limit?: number;
-  // リクエストを受けたサイト自身のホスト。自分自身を呼び出さないように OGP 取得の対象から外す
   excludeHost?: string;
 }
 
@@ -63,16 +68,16 @@ export async function fetchOgps(urls: string[], options: OgpOptions = {}): Promi
   const { budgetMs = TOTAL_BUDGET_MS, limit = MAX_LINKS, excludeHost } = options;
   const unique = [...new Set(urls)].filter((url) => !isSameHost(url, excludeHost)).slice(0, limit);
   const result = new Map<string, Ogp>();
-  const budget: RequestBudget = { count: 0 };
+  const context: FetchContext = { budget: { count: 0 }, excludeHost };
   const deadline = Date.now() + budgetMs;
   let index = 0;
 
   const run = async () => {
     while (index < unique.length) {
       const remaining = deadline - Date.now();
-      if (remaining <= 0 || budget.count >= MAX_REQUESTS) return;
+      if (remaining <= 0 || context.budget.count >= MAX_REQUESTS) return;
       const url = unique[index++];
-      const ogp = await fetchOgp(url, Math.min(REQUEST_TIMEOUT_MS, remaining), budget);
+      const ogp = await fetchOgp(url, Math.min(REQUEST_TIMEOUT_MS, remaining), context);
       if (ogp) result.set(url, ogp);
     }
   };
@@ -85,27 +90,36 @@ export async function fetchOgps(urls: string[], options: OgpOptions = {}): Promi
 export async function fetchOgp(
   url: string,
   timeoutMs = REQUEST_TIMEOUT_MS,
-  budget: RequestBudget = { count: 0 },
+  context: FetchContext = { budget: { count: 0 } },
 ): Promise<Ogp | null> {
   const cached = await readCached(url);
   if (cached !== undefined) return cached;
 
-  const ogp = await requestOgp(url, timeoutMs, budget);
-  // 書き込みを待たずに返すと、レスポンス返却時に取り消されることがある
-  await writeCached(url, ogp);
-  return ogp;
+  const outcome = await requestOgp(url, timeoutMs, context);
+  if (outcome.kind === "ok") {
+    await writeCached(url, outcome.ogp);
+    return outcome.ogp;
+  }
+  // ページ全体の都合 (時間切れ・回数切れ) で諦めた分はキャッシュしない。
+  // リンク先の失敗と混同して、正常なリンクを長くカードにしないままにしないため
+  if (outcome.kind === "failed") await writeCached(url, null);
+  return null;
 }
 
-async function requestOgp(url: string, timeoutMs: number, budget: RequestBudget): Promise<Ogp | null> {
+type Outcome = { kind: "ok"; ogp: Ogp } | { kind: "failed" } | { kind: "giveup" };
+
+async function requestOgp(url: string, timeoutMs: number, context: FetchContext): Promise<Outcome> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let target = url;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const safe = safeUrl(target);
-      if (!safe || isUnfetchableHost(new URL(safe))) return null;
-      if (budget.count >= MAX_REQUESTS) return null;
-      budget.count++;
+      if (!safe || isUnfetchableHost(new URL(safe)) || isSameHost(safe, context.excludeHost)) {
+        return { kind: "failed" };
+      }
+      if (context.budget.count >= MAX_REQUESTS) return { kind: "giveup" };
+      context.budget.count++;
 
       const response = await fetch(safe, {
         signal: controller.signal,
@@ -117,24 +131,25 @@ async function requestOgp(url: string, timeoutMs: number, budget: RequestBudget)
       if (response.status >= 300 && response.status < 400) {
         if (response.body) await response.body.cancel().catch(() => {});
         const location = response.headers.get("location");
-        if (!location) return null;
+        if (!location) return { kind: "failed" };
         try {
           target = new URL(location, safe).href;
         } catch {
-          return null;
+          return { kind: "failed" };
         }
         continue;
       }
 
-      if (!response.ok) return null;
+      if (!response.ok) return { kind: "failed" };
       const contentType = response.headers.get("content-type") ?? "";
-      if (!/html/i.test(contentType)) return null;
+      if (!/html/i.test(contentType)) return { kind: "failed" };
       const ogp = parseOgp(decode(await readBytes(response, MAX_BYTES), contentType), safe);
-      return ogp.title ? ogp : null;
+      return ogp.title ? { kind: "ok", ogp } : { kind: "failed" };
     }
-    return null;
+    return { kind: "failed" };
   } catch {
-    return null;
+    // ページ全体の残り時間で打ち切った場合は、リンク先の失敗として扱わない
+    return controller.signal.aborted && timeoutMs < REQUEST_TIMEOUT_MS ? { kind: "giveup" } : { kind: "failed" };
   } finally {
     clearTimeout(timer);
   }
@@ -160,11 +175,17 @@ async function readCached(url: string): Promise<Ogp | null | undefined> {
 async function writeCached(url: string, ogp: Ogp | null): Promise<void> {
   const cache = defaultCache();
   if (!cache) return;
+  // Cache API はこの指定を見て保持時間を決める。付けないと既定 (約 120 分) になってしまう
+  const maxAge = Math.floor((ogp ? CACHE_TTL_MS : FAILURE_TTL_MS) / 1000);
   try {
     await cache.put(
       `${CACHE_KEY_PREFIX}${encodeURIComponent(url)}`,
       new Response(JSON.stringify({ ogp }), {
-        headers: { "Content-Type": "application/json", [CACHED_AT_HEADER]: String(Date.now()) },
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": `public, max-age=${maxAge}`,
+          [CACHED_AT_HEADER]: String(Date.now()),
+        },
       }),
     );
   } catch {
@@ -309,14 +330,45 @@ function findTagEnd(html: string, from: number): number {
   return -1;
 }
 
-const ATTRIBUTE = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+const NAME_CHAR = /[-a-zA-Z0-9_:.]/;
 
+// タグの中の属性を 1 文字ずつ読む。`=` のない長い属性名でも後戻りで遅くならないようにする
 function parseAttributes(text: string): Map<string, string> {
   const attrs = new Map<string, string>();
-  for (const match of text.matchAll(ATTRIBUTE)) {
-    attrs.set(match[1].toLowerCase(), match[2] ?? match[3] ?? match[4] ?? "");
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && isSpace(text[i])) i++;
+    const nameStart = i;
+    while (i < text.length && NAME_CHAR.test(text[i])) i++;
+    if (i === nameStart) {
+      i++; // 属性名にならない文字は読み飛ばす
+      continue;
+    }
+    const name = text.slice(nameStart, i).toLowerCase();
+    while (i < text.length && isSpace(text[i])) i++;
+    if (text[i] !== "=") continue;
+    i++;
+    while (i < text.length && isSpace(text[i])) i++;
+    let value = "";
+    const quote = text[i];
+    if (quote === '"' || quote === "'") {
+      i++;
+      const start = i;
+      while (i < text.length && text[i] !== quote) i++;
+      value = text.slice(start, i);
+      if (i < text.length) i++;
+    } else {
+      const start = i;
+      while (i < text.length && !isSpace(text[i]) && text[i] !== ">") i++;
+      value = text.slice(start, i);
+    }
+    if (!attrs.has(name)) attrs.set(name, value);
   }
   return attrs;
+}
+
+function isSpace(char: string): boolean {
+  return char === " " || char === "\t" || char === "\n" || char === "\r" || char === "\f";
 }
 
 function tagText(html: string, tag: string): string | undefined {
@@ -371,17 +423,50 @@ function absoluteHttpsUrl(value: string | undefined, base: string): string | nul
 
 // localhost やプライベート IP など、外部に公開されていないホストへは取りに行かない
 function isUnfetchableHost(url: URL): boolean {
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  let host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  // 末尾のドット (localhost. など) を落としてから判定する
+  if (host.endsWith(".")) host = host.slice(0, -1);
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
     return true;
   }
   if (host.includes(":")) {
-    // IPv6 リテラル
-    if (host === "::" || host === "::1") return true;
-    if (/^::ffff:/.test(host)) return isPrivateIpv4(host.slice("::ffff:".length));
-    return /^f[cd]/.test(host) || /^fe[89ab]/.test(host);
+    const groups = ipv6Groups(host);
+    return groups ? isPrivateIpv6(groups) : false;
   }
   return isPrivateIpv4(host);
+}
+
+// IPv6 を 8 個の 16bit 値に展開する (解釈できなければ null)
+function ipv6Groups(host: string): number[] | null {
+  const [head, tail, ...rest] = host.split("::");
+  if (rest.length > 0) return null;
+  const toGroups = (section: string | undefined): (number | null)[] =>
+    section ? section.split(":").map((part) => (/^[0-9a-f]{1,4}$/.test(part) ? parseInt(part, 16) : null)) : [];
+  const h = toGroups(head);
+  const t = tail === undefined ? [] : toGroups(tail);
+  if (h.some((g) => g === null) || t.some((g) => g === null)) return null;
+  const groups = [...(h as number[])];
+  if (tail !== undefined) {
+    const missing = 8 - h.length - t.length;
+    if (missing < 0) return null;
+    groups.push(...Array.from({ length: missing }, () => 0), ...(t as number[]));
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+function isPrivateIpv6(groups: number[]): boolean {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  if (groups.every((group) => group === 0)) return true; // ::
+  const highZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (highZero && g5 === 0 && g6 === 0 && g7 === 1) return true; // ::1
+  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ユニークローカル)
+  if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (リンクローカル)
+  if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 (サイトローカル)
+  // IPv4 を埋め込んだ形 (::ffff:a.b.c.d や ::a.b.c.d)。URL は 16 進表記に正規化する
+  if (highZero && (g5 === 0xffff || g5 === 0)) {
+    return isPrivateIpv4(`${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`);
+  }
+  return false;
 }
 
 function isPrivateIpv4(host: string): boolean {
