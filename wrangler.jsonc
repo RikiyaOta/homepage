@@ -8,6 +8,10 @@
   // assets/ 以下のファイル (画像など) は Worker を通さずにそのまま返す。
   // パスに一致するファイルがないときだけ Worker が動く
   "assets": { "directory": "./assets" },
+  // トップページの材料を 5 分ごとに集めて KV に置く。
+  // KV の id は書かない。最初のデプロイで Wrangler が作り、以降は同じものを使う
+  "kv_namespaces": [{ "binding": "SNAPSHOT" }],
+  "triggers": { "crons": ["*/5 * * * *"] },
   "routes": [
     { "pattern": "rikiyaota.kyoto", "custom_domain": true },
     // Worker 内で www なしへリダイレクトする
