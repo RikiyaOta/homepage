@@ -195,8 +195,9 @@ function shorten(code: string): string {
 }
 
 // 投稿本文を HTML にする。URL はリンク、画像・動画は埋め込み、nostr: 参照は nostr.com へのリンクにする。
-// OGP が取れたリンクはカードで表示する
+// 単独の行にあるリンクは、OGP が取れればカードで表示する
 function noteContent(event: Event, ogps: Map<string, Ogp>): Html[] {
+  const content = event.content;
   return [...nip27.parse(event)].map((block) => {
     switch (block.type) {
       case "text":
@@ -230,22 +231,34 @@ function noteContent(event: Event, ogps: Map<string, Ogp>): Html[] {
         const video = youtubeVideo(url);
         if (video) return youtubeEmbed(video);
         const ogp = ogps.get(block.url);
-        if (ogp) return linkCard(ogp, url);
+        // 文の途中のリンクをカードにすると文章が分断されるので、単独の行にあるリンクだけカードにする
+        if (ogp && isOwnLine(content, block)) return linkCard(ogp, url);
         return html`<a href="${url}" rel="nofollow noopener">${displayUrl(url)}</a>`;
       }
     }
   });
 }
 
-// カード表示のために OGP を取りに行く対象の URL。画像・動画や YouTube (埋め込み済み) は除く
+// カード表示のために OGP を取りに行く対象の URL。
+// 単独の行にあるリンクだけを対象にし、画像・動画や YouTube (埋め込み済み) は除く
 export function postLinks(event: Event): string[] {
   const urls: string[] = [];
   for (const block of nip27.parse(event)) {
     if (block.type !== "url") continue;
     const url = safeUrl(block.url);
-    if (url && !youtubeVideo(url)) urls.push(block.url);
+    if (url && !youtubeVideo(url) && isOwnLine(event.content, block)) urls.push(block.url);
   }
   return urls;
+}
+
+// リンクが単独の行にあるか (前後の行内に他の文字がないか) を調べる
+function isOwnLine(content: string, block: { start: number; end: number }): boolean {
+  const before = content.slice(0, block.start);
+  const lineStart = before.lastIndexOf("\n") + 1;
+  if (before.slice(lineStart).trim() !== "") return false;
+  const after = content.slice(block.end);
+  const lineEnd = after.indexOf("\n");
+  return (lineEnd < 0 ? after : after.slice(0, lineEnd)).trim() === "";
 }
 
 // リンク先の OGP をカードにする。href は投稿に書かれた URL のまま使う

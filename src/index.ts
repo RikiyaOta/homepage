@@ -70,7 +70,7 @@ export default {
           ]);
           // 投稿に貼られたリンクの OGP を集める。取れなかったリンクは URL 表示のままになる
           const ogps = posts.ok
-            ? await fetchOgps(posts.data.posts.flatMap((post) => postLinks(post)))
+            ? await fetchOgps(posts.data.posts.flatMap((post) => postLinks(post)), { excludeHost: url.hostname })
             : new Map();
           const body = homePage({
             profile: profile.data,
