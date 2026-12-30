@@ -57,10 +57,48 @@ let secondRelay: MockRelay;
 let silentRelay: MockRelay;
 let slowRelay: MockRelay;
 
+// 外部サイトに実際にアクセスしないよう、OGP 取得の fetch を差し替える (疑似リレーと同じ考え方)。
+// ogp.test ドメインだけ仮の HTML を返し、それ以外は 404 にして URL 表示へのフォールバックを試す
+const OGP_PAGES: Record<string, string> = {
+  "/article": `<!doctype html><html><head>
+    <meta property="og:title" content="記事のタイトル" />
+    <meta property="og:description" content="記事の説明 &amp; 補足" />
+    <meta property="og:site_name" content="例のサイト" />
+    <meta property="og:image" content="/cover.png" />
+    </head><body>本文</body></html>`,
+  // og:title も <title> もないページ。カードにはしない
+  "/notitle": `<!doctype html><html><head>
+    <meta name="description" content="説明だけ" />
+    </head><body>本文</body></html>`,
+  "/inline": `<!doctype html><html><head>
+    <meta property="og:title" content="文中のリンク" />
+    </head><body>本文</body></html>`,
+};
+
+const realFetch = globalThis.fetch;
+// スタブが受けた URL。自サイトや文中のリンクを取得していないことの確認に使う
+const fetched: string[] = [];
+
+function installOgpStub(): void {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    fetched.push(url.href);
+    if (url.hostname !== "ogp.test") return new Response("offline", { status: 404 });
+    const body = OGP_PAGES[url.pathname] ?? (/^\/n\/\d+$/.test(url.pathname) ? ogpPage(url.pathname) : undefined);
+    if (!body) return new Response("not found", { status: 404 });
+    return new Response(body, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+  }) as typeof fetch;
+}
+
+function ogpPage(path: string): string {
+  return `<!doctype html><html><head><meta property="og:title" content="ページ ${path}" /></head><body>本文</body></html>`;
+}
+
 // 遅いリレーにだけ届いている投稿 (クライアントが一部のリレーにしか送れなかった場合の再現)
 const slowOnlyEvent = sign({ kind: 1, created_at: BASE_TIME + 7200, content: "遅いリレーにだけある投稿" });
 
 before(async () => {
+  installOgpStub();
   relay = await startMockRelay(events);
   secondRelay = await startMockRelay(events);
   silentRelay = await startMockRelay([], { silent: true });
@@ -68,6 +106,7 @@ before(async () => {
 });
 
 after(async () => {
+  globalThis.fetch = realFetch;
   await Promise.all([relay.close(), secondRelay.close(), silentRelay.close(), slowRelay.close()]);
 });
 
@@ -176,6 +215,93 @@ describe("トップページ", () => {
     assert.equal(res.status, 503);
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.match(await res.text(), /投稿を取得できませんでした/);
+  });
+});
+
+describe("OGP カード", () => {
+  let ogpRelay: MockRelay;
+
+  before(async () => {
+    ogpRelay = await startMockRelay([
+      sign({ kind: 0, content: JSON.stringify({ about: "テスト用のプロフィール" }) }),
+      sign({ kind: 1, created_at: BASE_TIME + 90, content: "カードの説明\nhttps://ogp.test/article" }),
+      sign({ kind: 1, created_at: BASE_TIME + 80, content: "文中のリンク https://ogp.test/inline です" }),
+      sign({ kind: 1, created_at: BASE_TIME + 70, content: "取得できない\nhttps://ogp.test/missing" }),
+      sign({ kind: 1, created_at: BASE_TIME + 60, content: "タイトルなし\nhttps://ogp.test/notitle" }),
+      sign({ kind: 1, created_at: BASE_TIME + 50, content: "画像\nhttps://ogp.test/photo.png" }),
+      sign({ kind: 1, created_at: BASE_TIME + 40, content: "自サイト\nhttps://rikiyaota.kyoto/page" }),
+    ]);
+  });
+
+  after(async () => {
+    await ogpRelay.close();
+  });
+
+  const fetchPage = () =>
+    worker.fetch(new Request("https://rikiyaota.kyoto/"), { NOSTR_NPUB: NPUB, NOSTR_RELAYS: ogpRelay.url }, ctx);
+
+  test("単独の行にあるリンクは OGP をカードで表示する", async () => {
+    const body = await (await fetchPage()).text();
+    assert.match(body, /<a class="card" href="https:\/\/ogp\.test\/article" rel="nofollow noopener">/);
+    assert.match(body, /<span class="card-site">例のサイト<\/span>/);
+    assert.match(body, /<span class="card-title">記事のタイトル<\/span>/);
+    assert.match(body, /<span class="card-desc">記事の説明 &amp; 補足<\/span>/);
+    // 相対 URL の og:image はページの URL を基準に解決する
+    assert.match(body, /<img class="card-image" src="https:\/\/ogp\.test\/cover\.png" alt="" loading="lazy" \/>/);
+  });
+
+  test("文の途中のリンクはカードにせず、取得もしない", async () => {
+    fetched.length = 0;
+    const body = await (await fetchPage()).text();
+    assert.match(body, /<a href="https:\/\/ogp\.test\/inline" rel="nofollow noopener">ogp\.test\/inline<\/a>/);
+    assert.ok(!body.includes('class="card" href="https://ogp.test/inline"'), "カードにしない");
+    assert.ok(!fetched.includes("https://ogp.test/inline"), "文中のリンクは取得しない");
+  });
+
+  test("OGP を取得できないリンクは今まで通り短い URL で表示する", async () => {
+    const body = await (await fetchPage()).text();
+    assert.match(body, /<a href="https:\/\/ogp\.test\/missing" rel="nofollow noopener">ogp\.test\/missing<\/a>/);
+    assert.ok(!body.includes('class="card" href="https://ogp.test/missing"'));
+  });
+
+  test("タイトルが取れないページはカードにしない", async () => {
+    const body = await (await fetchPage()).text();
+    assert.match(body, /<a href="https:\/\/ogp\.test\/notitle" rel="nofollow noopener">ogp\.test\/notitle<\/a>/);
+    assert.ok(!body.includes('class="card" href="https://ogp.test/notitle"'));
+  });
+
+  test("画像 URL にはカードを付けない", async () => {
+    const body = await (await fetchPage()).text();
+    assert.match(body, /<a href="https:\/\/ogp\.test\/photo\.png" rel="nofollow noopener"\s+><img src="https:\/\/ogp\.test\/photo\.png"/);
+    assert.ok(!body.includes('class="card" href="https://ogp.test/photo.png"'));
+  });
+
+  test("自サイトへのリンクは取得しない", async () => {
+    fetched.length = 0;
+    const body = await (await fetchPage()).text();
+    assert.match(body, /<a href="https:\/\/rikiyaota\.kyoto\/page" rel="nofollow noopener">rikiyaota\.kyoto\/page<\/a>/);
+    assert.ok(!fetched.some((url) => url.startsWith("https://rikiyaota.kyoto")), "自サイトは取得しない");
+  });
+
+  test("1 ページで取得するリンク数に上限がある", async () => {
+    const links = Array.from({ length: 25 }, (_, i) => `https://ogp.test/n/${i}`).join("\n");
+    const limitRelay = await startMockRelay([
+      sign({ kind: 0, content: JSON.stringify({ about: "上限テスト" }) }),
+      sign({ kind: 1, content: links }),
+    ]);
+    try {
+      fetched.length = 0;
+      const res = await worker.fetch(
+        new Request("https://rikiyaota.kyoto/"),
+        { NOSTR_NPUB: NPUB, NOSTR_RELAYS: limitRelay.url },
+        ctx,
+      );
+      const body = await res.text();
+      assert.equal(body.match(/<a class="card"/g)?.length ?? 0, 20);
+      assert.equal(fetched.filter((url) => url.includes("/n/")).length, 20);
+    } finally {
+      await limitRelay.close();
+    }
   });
 });
 

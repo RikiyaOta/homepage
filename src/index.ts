@@ -1,7 +1,8 @@
 import { config } from "./config.ts";
 import type { Html } from "./html.ts";
 import { decodeNpub, getPosts, getProfile } from "./nostr.ts";
-import { homePage, layout, notFoundPage } from "./pages.ts";
+import { fetchOgps } from "./ogp.ts";
+import { homePage, layout, notFoundPage, postLinks } from "./pages.ts";
 
 // 本番では何も設定しない。テストやローカル確認で取得先を差し替えるためのもの
 export interface Env {
@@ -67,11 +68,16 @@ export default {
             getProfile(site.relays, site.pubkey),
             getPosts(site.relays, site.pubkey, until),
           ]);
+          // 投稿に貼られたリンクの OGP を集める。取れなかったリンクは URL 表示のままになる
+          const ogps = posts.ok
+            ? await fetchOgps(posts.data.posts.flatMap((post) => postLinks(post)), { excludeHost: url.hostname })
+            : new Map();
           const body = homePage({
             profile: profile.data,
             npub: site.npub,
             page: posts.ok ? posts.data : null,
             isFirstPage: !until,
+            ogps,
           });
           return {
             body: layout({ profile: profile.data, body }),
