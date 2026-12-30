@@ -52,12 +52,7 @@ mise exec -- pnpm check
 
 `main` にマージすると GitHub Actions が `wrangler deploy` を実行します。カスタムドメインは [`wrangler.jsonc`](wrangler.jsonc) の `routes` で設定しています。
 
-GitHub Secrets に次の 2 つが必要です。
-
-| Secret | 内容 |
-| :--- | :--- |
-| `CLOUDFLARE_API_TOKEN` | Workers のデプロイ、カスタムドメイン設定、Workers KV の編集ができる API トークン |
-| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare のアカウント ID |
+デプロイに使う API トークンとアカウント ID は、[RikiyaOta/platform](https://github.com/RikiyaOta/platform) が発行し、GitHub の Environment `production` に書き込みます。手作業での登録は不要です。
 
 Workers KV は手作業で用意する必要はありません。最初のデプロイで Wrangler が自動で作り、以降は同じものを使います。
 
