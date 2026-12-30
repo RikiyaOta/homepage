@@ -1,4 +1,4 @@
-import { verifyEvent } from "nostr-tools/pure";
+import { getEventHash, verifyEvent } from "nostr-tools/pure";
 import { matchFilter } from "nostr-tools/filter";
 import * as nip10 from "nostr-tools/nip10";
 import * as nip19 from "nostr-tools/nip19";
@@ -19,6 +19,14 @@ export interface QueryResult<T> {
   ok: boolean;
 }
 
+// 署名の検証は 1 件ごとに CPU 時間がかかるので、検証済みのイベントは ID で見分けて省く
+export interface VerifiedIds {
+  // 以前に署名を検証したイベントの ID
+  known: ReadonlySet<string>;
+  // 今回採用したイベントの ID (ここに書き込む)
+  seen: Set<string>;
+}
+
 // リレーごとに持っている投稿が違うので、すべてのリレーの応答を待ってマージする。
 // 応答しないリレーがあっても、この時間で打ち切る
 const TIMEOUT_MS = 3000;
@@ -31,7 +39,11 @@ export function decodeNpub(npub: string): string {
 
 // 複数のリレーに同じ問い合わせを投げて結果をまとめる。
 // リレーから届いたイベントは、条件に合い署名が正しいものだけを採用する。
-export async function query(relays: string[], filter: Filter): Promise<QueryResult<Event[]>> {
+export async function query(
+  relays: string[],
+  filter: Filter,
+  verified?: VerifiedIds,
+): Promise<QueryResult<Event[]>> {
   if (relays.length === 0) return { data: [], ok: false };
   const events = new Map<string, Event>();
   const sockets: WebSocket[] = [];
@@ -77,7 +89,8 @@ export async function query(relays: string[], filter: Filter): Promise<QueryResu
         if (data[0] === "EVENT" && data[1] === "q") {
           const event = data[2] as Event;
           try {
-            if (!events.has(event.id) && matchFilter(filter, event) && verifyEvent(event)) {
+            if (!events.has(event.id) && matchFilter(filter, event) && isAuthentic(event, verified)) {
+              verified?.seen.add(event.id);
               events.set(event.id, event);
             }
           } catch {
@@ -106,8 +119,17 @@ export async function query(relays: string[], filter: Filter): Promise<QueryResu
   return { data: sorted, ok: responded > 0 };
 }
 
-export async function getProfile(relays: string[], pubkey: string): Promise<QueryResult<Profile | null>> {
-  const { data, ok } = await query(relays, { kinds: [0], authors: [pubkey], limit: 1 });
+// ID は投稿者・日時・本文などのハッシュなので、検証済みの ID と一致すれば中身も検証済みのものと同じ
+function isAuthentic(event: Event, verified: VerifiedIds | undefined): boolean {
+  return verified?.known.has(event.id) ? getEventHash(event) === event.id : verifyEvent(event);
+}
+
+export async function getProfile(
+  relays: string[],
+  pubkey: string,
+  verified?: VerifiedIds,
+): Promise<QueryResult<Profile | null>> {
+  const { data, ok } = await query(relays, { kinds: [0], authors: [pubkey], limit: 1 }, verified);
   const latest = data[0];
   if (!latest) return { data: null, ok };
   try {
@@ -132,13 +154,13 @@ export async function getPosts(
   relays: string[],
   pubkey: string,
   until?: number,
+  verified?: VerifiedIds,
 ): Promise<QueryResult<PostsPage>> {
-  const { data, ok } = await query(relays, {
-    kinds: [1],
-    authors: [pubkey],
-    limit: FETCH_LIMIT,
-    ...(until ? { until } : {}),
-  });
+  const { data, ok } = await query(
+    relays,
+    { kinds: [1], authors: [pubkey], limit: FETCH_LIMIT, ...(until ? { until } : {}) },
+    verified,
+  );
 
   const topLevel = data.filter((event) => {
     const { root, reply } = nip10.parse(event);

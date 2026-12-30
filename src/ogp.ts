@@ -47,6 +47,14 @@ const FAILURE_TTL_MS = 60 * 60 * 1000;
 const CACHED_AT_HEADER = "X-Ogp-Cached-At";
 const CACHE_KEY_PREFIX = "https://ogp.invalid/";
 
+// 取得結果の置き場所。undefined は「まだ取得していないか、期限切れ」、null は「取得したが失敗だった」
+export interface OgpStore {
+  read(url: string): Promise<Ogp | null | undefined>;
+  write(url: string, ogp: Ogp | null): Promise<void>;
+}
+
+export type OgpRecord = Record<string, { ogp: Ogp | null; at: number }>;
+
 interface RequestBudget {
   count: number;
 }
@@ -55,20 +63,23 @@ interface FetchContext {
   budget: RequestBudget;
   // リクエストを受けたサイト自身のホスト。リダイレクト先も含めて取得対象から外す
   excludeHost?: string;
+  store?: OgpStore;
 }
 
 export interface OgpOptions {
   budgetMs?: number;
   limit?: number;
   excludeHost?: string;
+  // 省略すると Cache API を使う
+  store?: OgpStore;
 }
 
 // 複数のリンクをまとめて取得する。同じ URL は 1 回だけ、上限まで。
 export async function fetchOgps(urls: string[], options: OgpOptions = {}): Promise<Map<string, Ogp>> {
-  const { budgetMs = TOTAL_BUDGET_MS, limit = MAX_LINKS, excludeHost } = options;
+  const { budgetMs = TOTAL_BUDGET_MS, limit = MAX_LINKS, excludeHost, store } = options;
   const unique = [...new Set(urls)].filter((url) => !isSameHost(url, excludeHost)).slice(0, limit);
   const result = new Map<string, Ogp>();
-  const context: FetchContext = { budget: { count: 0 }, excludeHost };
+  const context: FetchContext = { budget: { count: 0 }, excludeHost, store };
   const deadline = Date.now() + budgetMs;
   let index = 0;
 
@@ -92,17 +103,18 @@ export async function fetchOgp(
   timeoutMs = REQUEST_TIMEOUT_MS,
   context: FetchContext = { budget: { count: 0 } },
 ): Promise<Ogp | null> {
-  const cached = await readCached(url);
+  const store = context.store ?? cacheApiStore;
+  const cached = await store.read(url);
   if (cached !== undefined) return cached;
 
   const outcome = await requestOgp(url, timeoutMs, context);
   if (outcome.kind === "ok") {
-    await writeCached(url, outcome.ogp);
+    await store.write(url, outcome.ogp);
     return outcome.ogp;
   }
   // ページ全体の都合 (時間切れ・回数切れ) で諦めた分はキャッシュしない。
   // リンク先の失敗と混同して、正常なリンクを長くカードにしないままにしないため
-  if (outcome.kind === "failed") await writeCached(url, null);
+  if (outcome.kind === "failed") await store.write(url, null);
   return null;
 }
 
@@ -155,6 +167,28 @@ async function requestOgp(url: string, timeoutMs: number, context: FetchContext)
   }
 }
 
+function isExpired(ogp: Ogp | null, at: number): boolean {
+  const age = Date.now() - at;
+  return !Number.isFinite(age) || age >= (ogp ? CACHE_TTL_MS : FAILURE_TTL_MS);
+}
+
+// 前回の結果 (previous) を期限まで使い回し、今回使った分だけを next に書き出す
+export function recordStore(previous: OgpRecord, next: OgpRecord): OgpStore {
+  return {
+    async read(url) {
+      const entry = Object.hasOwn(previous, url) ? previous[url] : undefined;
+      if (!entry || isExpired(entry.ogp, entry.at)) return undefined;
+      next[url] = entry;
+      return entry.ogp;
+    },
+    async write(url, ogp) {
+      next[url] = { ogp, at: Date.now() };
+    },
+  };
+}
+
+const cacheApiStore: OgpStore = { read: readCached, write: writeCached };
+
 // OGP のキャッシュ。Cloudflare の Cache API があれば使い、Node のテストなどでは毎回取りに行く
 async function readCached(url: string): Promise<Ogp | null | undefined> {
   const cache = defaultCache();
@@ -162,10 +196,8 @@ async function readCached(url: string): Promise<Ogp | null | undefined> {
   try {
     const hit = await cache.match(`${CACHE_KEY_PREFIX}${encodeURIComponent(url)}`);
     if (!hit) return undefined;
-    const age = Date.now() - Number(hit.headers.get(CACHED_AT_HEADER));
     const data = (await hit.json()) as { ogp: Ogp | null };
-    const ttl = data.ogp ? CACHE_TTL_MS : FAILURE_TTL_MS;
-    if (!Number.isFinite(age) || age >= ttl) return undefined;
+    if (isExpired(data.ogp, Number(hit.headers.get(CACHED_AT_HEADER) ?? NaN))) return undefined;
     return data.ogp;
   } catch {
     return undefined;

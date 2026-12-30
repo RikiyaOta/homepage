@@ -3,9 +3,19 @@ import type { Html } from "./html.ts";
 import { decodeNpub, getPosts, getProfile } from "./nostr.ts";
 import { fetchOgps } from "./ogp.ts";
 import { homePage, layout, notFoundPage, postLinks } from "./pages.ts";
+import {
+  isFresh,
+  readSnapshot,
+  refreshSnapshot,
+  snapshotOgps,
+  type Snapshot,
+  type SnapshotStorage,
+} from "./snapshot.ts";
 
-// 本番では何も設定しない。テストやローカル確認で取得先を差し替えるためのもの
 export interface Env {
+  // トップページの作り置きを置く KV。なければリレーから直接取得する
+  SNAPSHOT?: SnapshotStorage;
+  // 以下は本番では設定しない。テストやローカル確認で取得先を差し替えるためのもの
   NOSTR_RELAYS?: string;
   NOSTR_NPUB?: string;
 }
@@ -33,6 +43,8 @@ const FRESH_SECONDS = 300;
 const STALE_SECONDS = 60 * 60 * 24;
 const BROWSER_MAX_AGE = 60;
 const RENDERED_AT = "X-Rendered-At";
+// 作り置きから表示したときに、その作成日時を入れる (動作確認用)
+const SNAPSHOT_AT = "X-Snapshot-At";
 
 const COMMON_HEADERS: Record<string, string> = {
   "Content-Security-Policy":
@@ -44,6 +56,13 @@ const COMMON_HEADERS: Record<string, string> = {
 };
 
 export default {
+  // 5 分ごとの定期実行 (wrangler.jsonc の triggers)。失敗すると Cloudflare の管理画面にエラーとして残る
+  async scheduled(_controller: unknown, env: Env): Promise<void> {
+    if (!env.SNAPSHOT) throw new Error("KV (SNAPSHOT) が設定されていません");
+    const { relays, pubkey } = siteFromEnv(env);
+    await refreshSnapshot(env.SNAPSHOT, { relays, pubkey, excludeHost: config.host });
+  },
+
   async fetch(request: Request, env: Env, ctx: Context): Promise<Response> {
     const url = new URL(request.url);
 
@@ -62,12 +81,18 @@ export default {
     switch (url.pathname) {
       case "/": {
         const until = parseUntil(url.searchParams.get("until"));
+        // 最新のページは作り置きから表示する。古い投稿のページは作り置きしない
+        const snapshot = until ? null : await readSnapshot(env.SNAPSHOT, site.pubkey);
+        if (snapshot && isFresh(snapshot)) return snapshotResponse(snapshot, site);
+
         const key = `${url.origin}/${until ? `?until=${until}` : ""}`;
         return cached(key, ctx, async () => {
           const [profile, posts] = await Promise.all([
             getProfile(site.relays, site.pubkey),
             getPosts(site.relays, site.pubkey, until),
           ]);
+          // 定期実行が止まっていてリレーにもつながらないときは、古い作り置きで代用する
+          if (snapshot && !(posts.ok && profile.ok)) return renderSnapshot(snapshot, site);
           // 投稿に貼られたリンクの OGP を集める。取れなかったリンクは URL 表示のままになる
           const ogps = posts.ok
             ? await fetchOgps(posts.data.posts.flatMap((post) => postLinks(post)), { excludeHost: url.hostname })
@@ -100,6 +125,18 @@ export default {
     }
   },
 };
+
+function renderSnapshot(snapshot: Snapshot, site: Site): Rendered {
+  const { profile, page } = snapshot;
+  const body = homePage({ profile, npub: site.npub, page, isFirstPage: true, ogps: snapshotOgps(snapshot) });
+  return { body: layout({ profile, body }), status: 200, cacheable: isFresh(snapshot) };
+}
+
+function snapshotResponse(snapshot: Snapshot, site: Site): Response {
+  const response = htmlResponse(renderSnapshot(snapshot, site));
+  response.headers.set(SNAPSHOT_AT, new Date(snapshot.savedAt).toISOString());
+  return response;
+}
 
 function siteFromEnv(env: Env): Site {
   const npub = env.NOSTR_NPUB || config.npub;
