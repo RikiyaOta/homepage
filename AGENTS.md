@@ -40,6 +40,7 @@
 | [`src/index.ts`](src/index.ts)   | ルーティング、キャッシュ、レスポンスヘッダー                     |
 | [`src/nostr.ts`](src/nostr.ts)   | リレーへの問い合わせ（WebSocket 直接）とプロフィール・投稿の取得 |
 | [`src/pages.ts`](src/pages.ts)   | HTML テンプレートと CSS                                          |
+| [`src/ogp.ts`](src/ogp.ts)       | リンク先の OGP の取得とパース                                    |
 | [`src/html.ts`](src/html.ts)     | 自動エスケープ付きの `html` タグ関数                             |
 | [`tests/`](tests)                | Node 標準テストランナーのテストと疑似リレー                      |
 
@@ -50,6 +51,7 @@
 - 投稿の日付は本文の頭に小さく添える（今年は「9月30日」、それ以前は「2025年12月31日」）。日付は primal.net の投稿ページ (`/e/<nevent>`) へのリンク。トップのプロフィールリンクは nosta.me。
 - 参考にしたサイトの見た目（タブ、大きな太字のサイト名、点線の罫線、右寄せの日付）に寄せないこと。
 - 本文の URL は `https://` と `www.` を外し、40 文字を超えたら「…」で省いて表示する。YouTube の動画 URL は URL の代わりに `youtube-nocookie.com` のプレーヤーを iframe で埋め込む（CSP の `frame-src` で許可）。
+- リンクを貼った投稿は、リンク先の OGP（タイトル・説明・サイト名・画像）をカードにして表示する。取得できなかったリンクは URL 表示のままにする。画像 URL や YouTube（埋め込み済み）はカードにしない。
 - Web フォントは読み込まず OS のフォントを使う。CSS は `src/pages.ts` 内に直接書く。
 - クライアント JavaScript は使わない（CSP でも禁止している）。
 - ダークモードは `prefers-color-scheme` で対応する。
@@ -96,6 +98,13 @@
 - ランナーは Node.js 24 で動作するため、`actions/checkout@v7` や `jdx/mise-action@v4` 等の Node 24 対応アクションを使用し、`pinact` でピン留めすること。
 
 ---
+
+### ⑦ OGP カード
+
+- 依存パッケージは増やさない。HTML からのメタタグ抽出は `src/ogp.ts` の正規表現で行う。
+- リンク先への HTTP 要求は待ち時間 (`REQUEST_TIMEOUT_MS`) と取得サイズ (`MAX_BYTES`)、1 ページあたりの合計時間 (`TOTAL_BUDGET_MS`) に上限を設ける。取れなかったリンクは URL 表示に落とす。
+- `localhost` やプライベート IP など、外部に公開されていないホストへは取りに行かない。OGP の値は HTML エスケープされていることがあるので、いったん戻してから `html` タグ関数で出力する。
+- テストでは本物のサイトへ接続しない。`tests/site.test.ts` で `globalThis.fetch` を差し替え、`ogp.test` ドメインだけ仮の HTML を返す（疑似リレーと同じ考え方）。
 
 ## 4. 検証ワークフロー
 

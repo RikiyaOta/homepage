@@ -2,6 +2,7 @@ import * as nip19 from "nostr-tools/nip19";
 import * as nip27 from "nostr-tools/nip27";
 import { html, raw, safeUrl, type Html } from "./html.ts";
 import type { Event, PostsPage, Profile } from "./nostr.ts";
+import type { Ogp } from "./ogp.ts";
 import { config } from "./config.ts";
 
 const STYLE = `
@@ -10,10 +11,11 @@ const STYLE = `
   --text: #1f1f1f;
   --muted: #8c8c86;
   --accent: #b4532a;
+  --border: #e5e2db;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #171716; --text: #e8e6e1; --muted: #8a8882; --accent: #e08a5e; }
+  :root { --bg: #171716; --text: #e8e6e1; --muted: #8a8882; --accent: #e08a5e; --border: #38373a; }
 }
 * { box-sizing: border-box; }
 html {
@@ -39,6 +41,12 @@ h2 { font-size: 0.8rem; font-weight: 600; color: var(--muted); letter-spacing: 0
 .posts img.emoji { display: inline; height: 1.4em; margin: 0; vertical-align: middle; }
 .posts .youtube { display: block; width: 100%; aspect-ratio: 16 / 9; margin: 0.5rem 0; border: 0; }
 .posts .youtube.shorts { width: auto; height: min(480px, 70vh); aspect-ratio: 9 / 16; max-width: 100%; }
+.posts .card { display: block; margin: 0.6rem 0; border: 1px solid var(--border); border-radius: 0.5rem; overflow: hidden; text-decoration: none; color: inherit; white-space: normal; }
+.posts .card-image { display: block; width: 100%; max-height: 240px; object-fit: cover; margin: 0; }
+.posts .card-body { display: block; padding: 0.7rem 0.9rem; }
+.posts .card-site { display: block; font-size: 0.75rem; color: var(--muted); }
+.posts .card-title { display: block; font-weight: 600; }
+.posts .card-desc { display: block; font-size: 0.85rem; line-height: 1.6; color: var(--muted); margin-top: 0.2rem; }
 .muted { color: var(--muted); }
 .pager { font-size: 0.9rem; }
 .pager span { color: var(--muted); margin: 0 0.4rem; }
@@ -77,8 +85,9 @@ export function homePage(options: {
   npub: string;
   page: PostsPage | null;
   isFirstPage: boolean;
+  ogps: Map<string, Ogp>;
 }): Html {
-  const { profile, npub, page, isFirstPage } = options;
+  const { profile, npub, page, isFirstPage, ogps } = options;
   const links = [
     { label: "Nostr", url: `https://nosta.me/${npub}` },
     ...config.links,
@@ -94,7 +103,7 @@ export function homePage(options: {
     </header>
     <main>
       <h2>Posts</h2>
-      ${postList(page, isFirstPage)}
+      ${postList(page, isFirstPage, ogps)}
     </main>`;
 }
 
@@ -108,7 +117,7 @@ export function notFoundPage(): Html {
     </main>`;
 }
 
-function postList(page: PostsPage | null, isFirstPage: boolean): Html {
+function postList(page: PostsPage | null, isFirstPage: boolean, ogps: Map<string, Ogp>): Html {
   if (!page) {
     return html`<p class="muted">
       投稿を取得できませんでした。時間をおいて再度お試しください。
@@ -139,7 +148,7 @@ function postList(page: PostsPage | null, isFirstPage: boolean): Html {
         const url = `https://primal.net/e/${nip19.neventEncode({ id: post.id, author: post.pubkey })}`;
         // li は white-space: pre-wrap なので、タグの前後に改行や字下げを入れると表示に出てしまう
         // prettier-ignore
-        return html`<li><a class="date" href="${url}"><time datetime="${date.toISOString()}" title="${fullDate.format(date)}">${shortDate(date, now)}</time></a>${noteContent(post)}</li>`;
+        return html`<li><a class="date" href="${url}"><time datetime="${date.toISOString()}" title="${fullDate.format(date)}">${shortDate(date, now)}</time></a>${noteContent(post, ogps)}</li>`;
       })}
     </ol>
     ${pagerHtml}`;
@@ -185,8 +194,9 @@ function shorten(code: string): string {
   return code.length > 24 ? `${code.slice(0, 16)}…${code.slice(-6)}` : code;
 }
 
-// 投稿本文を HTML にする。URL はリンク、画像・動画は埋め込み、nostr: 参照は nostr.com へのリンクにする
-function noteContent(event: Event): Html[] {
+// 投稿本文を HTML にする。URL はリンク、画像・動画は埋め込み、nostr: 参照は nostr.com へのリンクにする。
+// OGP が取れたリンクはカードで表示する
+function noteContent(event: Event, ogps: Map<string, Ogp>): Html[] {
   return [...nip27.parse(event)].map((block) => {
     switch (block.type) {
       case "text":
@@ -219,10 +229,41 @@ function noteContent(event: Event): Html[] {
       default: {
         const video = youtubeVideo(url);
         if (video) return youtubeEmbed(video);
+        const ogp = ogps.get(block.url);
+        if (ogp) return linkCard(ogp, url);
         return html`<a href="${url}" rel="nofollow noopener">${displayUrl(url)}</a>`;
       }
     }
   });
+}
+
+// カード表示のために OGP を取りに行く対象の URL。画像・動画や YouTube (埋め込み済み) は除く
+export function postLinks(event: Event): string[] {
+  const urls: string[] = [];
+  for (const block of nip27.parse(event)) {
+    if (block.type !== "url") continue;
+    const url = safeUrl(block.url);
+    if (url && !youtubeVideo(url)) urls.push(block.url);
+  }
+  return urls;
+}
+
+// リンク先の OGP をカードにする。href は投稿に書かれた URL のまま使う
+function linkCard(ogp: Ogp, url: string): Html {
+  const image = safeUrl(ogp.image);
+  const site = ogp.siteName || hostOf(url);
+  const title = ogp.title || displayUrl(url);
+  // li は white-space: pre-wrap だが、.card で normal に戻しているので、ここでは改行を入れない
+  // prettier-ignore
+  return html`<a class="card" href="${url}" rel="nofollow noopener">${image && html`<img class="card-image" src="${image}" alt="" loading="lazy" />`}<span class="card-body"><span class="card-site">${site}</span><span class="card-title">${title}</span>${ogp.description && html`<span class="card-desc">${ogp.description}</span>`}</span></a>`;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
 }
 
 const DISPLAY_URL_LENGTH = 40;
