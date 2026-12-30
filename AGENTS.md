@@ -36,8 +36,8 @@
 
 | ファイル                         | 役割                                                             |
 | :------------------------------- | :--------------------------------------------------------------- |
-| [`src/config.ts`](src/config.ts) | サイト名・npub・リンク・取得先リレー                             |
-| [`src/index.ts`](src/index.ts)   | ルーティング、キャッシュ、レスポンスヘッダー                     |
+| [`src/config.ts`](src/config.ts) | サイト名・ホスト名・npub・リンク・取得先リレー                             |
+| [`src/index.ts`](src/index.ts)   | ルーティング、定期実行の入口、キャッシュ、レスポンスヘッダー     |
 | [`src/nostr.ts`](src/nostr.ts)   | リレーへの問い合わせ（WebSocket 直接）とプロフィール・投稿の取得 |
 | [`src/pages.ts`](src/pages.ts)   | HTML テンプレートと CSS                                          |
 | [`src/ogp.ts`](src/ogp.ts)       | リンク先の OGP の取得とパース                                    |
@@ -78,22 +78,24 @@
 
 ### ③ キャッシュ
 
-- トップページは、5 分ごとの定期実行 (`scheduled`) が KV に置いた材料から表示する（[`src/snapshot.ts`](src/snapshot.ts)）。アクセス時にリレーや外部サイトを待たせないため。
+- トップページは、5 分ごとの定期実行 (`scheduled`) が KV に置いた材料から表示する（[`src/snapshot.ts`](src/snapshot.ts)）。アクセス時にリレーや外部サイトを待たせないため。新しい投稿の反映はおおむね 5〜7 分。
   - 置くのは HTML ではなく材料。形を変えたら `VERSION` を上げること。
   - 15 分以上古ければ定期実行が止まっているとみなし、リレーから直接取得する。それも失敗したら古い作り置きで代用する。
   - リレーから取得できなかった定期実行は、作り置きを上書きせずエラーにする。
   - 署名の検証は 1 件あたり 2 ミリ秒ほど CPU を使うので、検証済みの ID は作り置きに残し、次回はハッシュの照合だけにする。
+  - 作り置きから表示したときだけ、応答に `X-Snapshot-At`（作成日時）を付ける。15 分以上古い作り置きで代用したときは付けない。
+  - `wrangler.jsonc` に KV の id は書かない。最初のデプロイで Wrangler が作り、以降は同じものを使う。
   - KV の無料枠は 1 日 1,000 回の書き込みまで。定期実行の間隔を縮めるときは注意すること。
 - 以下は、前の投稿のページと、作り置きが使えないときのトップページの話。
 - Cache API (`caches.default`) を使う。5 分以内はキャッシュを返し、過ぎたらリレーから取得し直して新しいページを返す。
-- stale-while-revalidate（古いページを返しつつ裏で作り直す）にはしないこと。アクセスの少ないサイトでは、ほぼ毎回の初回表示が古い内容になってしまう。
+- stale-while-revalidate（古いページを返しつつ裏で作り直す）にはしないこと。アクセスの少ないサイトでは、ほぼ毎回の初回表示が古い内容になってしまう。（作り置きはアクセスと関係なく更新されるので、この問題は起きない）
 - 作り直しでリレーから取得できなかったとき（自己紹介か投稿が取れなかったとき）は、古いキャッシュがあればそれを返す (stale-if-error)。古いキャッシュは最長 24 時間保持する。
 - リレーから 1 つも応答がなく、古いキャッシュもないときは 503 を返し、キャッシュしない。
 - Cache API はカスタムドメインでのみ有効。Node のテストでは `caches` がないので毎回作る。
 
 ### ④ テスト
 
-- 本物のリレーには接続しない。[`tests/mock-relay.ts`](tests/mock-relay.ts) を起動し、`Env` の `NOSTR_RELAYS` / `NOSTR_NPUB` で接続先を差し替えて Worker の `fetch` を直接呼ぶ。
+- 本物のリレーには接続しない。[`tests/mock-relay.ts`](tests/mock-relay.ts) を起動し、`Env` の `NOSTR_RELAYS` / `NOSTR_NPUB` で接続先を差し替えて Worker の `fetch` / `scheduled` を直接呼ぶ。KV はメモリ上の偽物を渡す（[`tests/snapshot.test.ts`](tests/snapshot.test.ts)）。
 - テストファイルは TypeScript のまま Node で実行する（型の除去のみ）。`enum` などの型以外の構文は使わないこと（`tsconfig.json` の `erasableSyntaxOnly`）。
 
 ### ⑤ pnpm
@@ -108,11 +110,11 @@
 ### ⑦ OGP カード
 
 - 依存パッケージは増やさない。メタタグの抽出は `src/ogp.ts` の自前の走査で行う。`</head>` まで・タグ長・タグ数の上限を設け、閉じないタグが並んでいても走査量が入力サイズに比例するようにする（正規表現の後戻りで CPU を使い切らないため）。
-- 外部への HTTP 要求は待ち時間 (`REQUEST_TIMEOUT_MS`)・取得サイズ (`MAX_BYTES`)・取得回数 (`MAX_REQUESTS`、リダイレクトを含む)・1 ページの合計時間 (`TOTAL_BUDGET_MS`) に上限を設ける。リダイレクトは自分で追い、飛び先のホストも検査する。
-- 単独の行にあるリンクだけをカードの対象にし、文の途中のリンクは URL のまま表示する。`localhost` やプライベート IP（IPv6 を含む）、リクエストを受けたサイト自身のホストには取りに行かない。
+- 外部への HTTP 要求は待ち時間 (`REQUEST_TIMEOUT_MS`)・取得サイズ (`MAX_BYTES`)・取得回数 (`MAX_REQUESTS`、リダイレクトを含む)・1 ページの合計時間 (`TOTAL_BUDGET_MS`。定期実行では `OGP_BUDGET_MS`) に上限を設ける。リダイレクトは自分で追い、飛び先のホストも検査する。
+- 単独の行にあるリンクだけをカードの対象にし、文の途中のリンクは URL のまま表示する。`localhost` やプライベート IP（IPv6 を含む）、サイト自身のホスト（アクセス時はリクエストのホスト、定期実行では `config.host`）には取りに行かない。
 - タイトルが取れないページはカードにしない。`og:image` は https だけ使う（CSP が `img-src https:`）。OGP の値は HTML エスケープされていることがあるので、いったん戻してから `html` タグ関数で出力する。
-- 取得結果は URL ごとに 1 日キャッシュする。置き場所は、定期実行では作り置きの中、アクセス時は Cache API（失敗は 1 時間）。保持時間は応答の `Cache-Control` で指定する（付けないと既定の約 120 分になる）。ページ全体の時間切れ・回数切れで諦めた分は、リンク先の失敗と混ぜずキャッシュしない。
-- テストでは本物のサイトへ接続しない。`tests/ogp.test.ts` と `tests/site.test.ts` で `globalThis.fetch` を差し替える（疑似リレーと同じ考え方）。
+- 取得結果は URL ごとに、成功は 1 日、失敗は 1 時間キャッシュする。置き場所は、定期実行では作り置きの中、アクセス時は Cache API。Cache API では保持時間を応答の `Cache-Control` で指定する（付けないと既定の約 120 分になる）。ページ全体の時間切れ・回数切れで諦めた分は、リンク先の失敗と混ぜずキャッシュしない。
+- テストでは本物のサイトへ接続しない。`tests/ogp.test.ts`・`tests/site.test.ts`・`tests/snapshot.test.ts` で `globalThis.fetch` を差し替える（疑似リレーと同じ考え方）。
 
 ---
 
@@ -127,7 +129,7 @@ mise exec -- pnpm test             # テスト（疑似リレーを使用）
 mise exec -- pnpm check            # Worker のバンドル確認 (wrangler deploy --dry-run)
 ```
 
-見た目を確認するときは `mise exec -- pnpm dev` で起動する。取得先を疑似リレーに向けるには `--var NOSTR_RELAYS:<url> --var NOSTR_NPUB:<npub>` を付ける。
+見た目を確認するときは `mise exec -- pnpm dev` で起動する。取得先を疑似リレーに向けるには `--var NOSTR_RELAYS:<url> --var NOSTR_NPUB:<npub>` を付ける。定期実行は `--test-scheduled` を付けて起動し、`/__scheduled?cron=*/5+*+*+*+*` を開くと動く。
 
 ---
 
@@ -143,7 +145,7 @@ mise exec -- pnpm check            # Worker のバンドル確認 (wrangler depl
 ├── tests/                   # テストと疑似リレー
 ├── assets/                  # 固定ファイル (Workers Static Assets で配信)
 ├── renovate.json            # 依存の自動更新 (現在は停止中)
-├── wrangler.jsonc           # Worker 設定 (カスタムドメイン)
+├── wrangler.jsonc           # Worker 設定 (カスタムドメイン・KV・定期実行)
 ├── tsconfig.json
 ├── pnpm-workspace.yaml
 ├── mise.toml                # ツール定義
