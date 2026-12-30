@@ -107,7 +107,18 @@
 
 - ランナーは Node.js 24 で動作するため、`actions/checkout@v7` や `jdx/mise-action@v4` 等の Node 24 対応アクションを使用し、`pinact` でピン留めすること。
 
-### ⑦ OGP カード
+### ⑦ デプロイの鍵とリポジトリ設定（`RikiyaOta/platform` で管理）
+
+- このリポジトリの設定（説明、ブランチ保護、必須の CI、Environment）と、デプロイ用の Cloudflare トークンは、別リポジトリの [`RikiyaOta/platform`](https://github.com/RikiyaOta/platform) が Terraform で管理している。GitHub や Cloudflare の画面で直接変えないこと。
+- 定義は platform の [`projects.yaml`](https://github.com/RikiyaOta/platform/blob/main/projects.yaml) の `homepage`。次のものが、main からしか使えない Environment `production` に書き込まれ、`deploy.yml` が使う。
+  - Secret `DEPLOY_CLOUDFLARE_API_TOKEN`: `wrangler deploy` 用のトークン
+  - Variable `CLOUDFLARE_ACCOUNT_ID`: アカウント ID
+  - Secret `TFSTATE_R2_*`: Terraform 用の鍵。このリポジトリは Terraform を使わないので未使用
+- **Wrangler で新しい種類のリソース（D1、R2 など）やドメインを使うときは、先に platform でトークンの権限を足す。** 足りないとデプロイが `Authentication error` で失敗する。
+- `ci.yml` のジョブ名 (`name`) を変えるときは、platform の `required_status_checks` も合わせること。ずれるとマージできなくなる。
+- platform で作業するときは、platform の `AGENTS.md` に従うこと（マージの条件などが決まっている）。
+
+### ⑧ OGP カード
 
 - 依存パッケージは増やさない。メタタグの抽出は `src/ogp.ts` の自前の走査で行う。`</head>` まで・タグ長・タグ数の上限を設け、閉じないタグが並んでいても走査量が入力サイズに比例するようにする（正規表現の後戻りで CPU を使い切らないため）。
 - 外部への HTTP 要求は待ち時間 (`REQUEST_TIMEOUT_MS`)・取得サイズ (`MAX_BYTES`)・取得回数 (`MAX_REQUESTS`、リダイレクトを含む)・1 ページの合計時間 (`TOTAL_BUDGET_MS`。定期実行では `OGP_BUDGET_MS`) に上限を設ける。リダイレクトは自分で追い、飛び先のホストも検査する。
@@ -140,7 +151,7 @@ mise exec -- pnpm check            # Worker のバンドル確認 (wrangler depl
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml           # PR 検証
-│       └── deploy.yml       # main マージ時に wrangler deploy
+│       └── deploy.yml       # main マージ時に wrangler deploy (鍵は platform が発行)
 ├── src/                     # Worker 本体
 ├── tests/                   # テストと疑似リレー
 ├── assets/                  # 固定ファイル (Workers Static Assets で配信)
